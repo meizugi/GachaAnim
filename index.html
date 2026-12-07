@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="sharp" data-buttons="solid" data-motion="on">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>GachaAnim — Project SEKAI 3D pull renderer</title>
+  <meta name="description" content="Browser-based Project SEKAI 3D gacha pull renderer. Randomize 10-pulls, customize each crystal orb, and play all four rarity outcomes at 720p 30 fps." />
+  <meta name="page-type" content="software" />
+  <meta name="site-kind" content="gaming" />
+  <meta name="theme-color" content="#0a0d14" />
+  <meta property="og:title" content="GachaAnim — Project SEKAI 3D pull renderer" />
+  <meta property="og:description" content="Client-side 720p 30 fps layered 10-pull animation player with 4 outcomes and 30 crystal orb overlays." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="./share.jpg" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400..600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- deal: kind=gaming/software palette=blue-black-cornflower type=geist+geist-mono radius=sharp buttons=solid nav=nav-centre footer=footer-dark -->
+  <header class="nav">
+    <div class="wrap nav__inner">
+      <a class="skip-link" href="#top">Skip to player</a>
+      <a class="brand" href="#top" aria-label="GachaAnim home">
+        <span class="mark" aria-hidden="true"></span>
+        <span class="brand__name">GachaAnim</span>
+      </a>
+      <nav class="nav__links" aria-label="Primary">
+        <a class="nav__link" href="#player">Player</a>
+        <a class="nav__link" href="#details">Specs</a>
+        <a class="nav__link" href="https://github.com/meizugi/GachaAnim" target="_blank" rel="noreferrer">GitHub</a>
+      </nav>
+      <button id="navRollBtn" class="btn btn--primary" type="button" disabled>Roll 10-pull</button>
+    </div>
+  </header>
+
+  <main id="top">
+    <section id="player" class="hero" data-enter>
+      <div class="wrap">
+        <div class="hero__head">
+          <div class="hero__copy">
+            <h1>Project SEKAI 3D pull renderer. <span class="muted">Live in your browser.</span></h1>
+            <p class="hero__fact">720p 30 fps &middot; 4 rarity outcomes &middot; 30 transparent crystal orb layers &middot; video-only</p>
+          </div>
+          <div class="hero__meta">
+            <span id="assetBadge" class="meta-pill">Loading pack&hellip;</span>
+          </div>
+        </div>
+
+        <div class="app-frame">
+          <div class="stage-frame">
+            <canvas id="stageCanvas" width="1280" height="720" aria-label="Gacha animation stage"></canvas>
+
+            <div id="overlayPrompt" class="stage-overlay">
+              <button id="playCenterBtn" class="btn btn--primary btn--stage" type="button" disabled>
+                <svg class="icon-play" width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true">
+                  <path d="M3 2.2v9.6L11.6 7 3 2.2z" />
+                </svg>
+                <span id="playCenterText">Loading assets&hellip;</span>
+              </button>
+            </div>
+
+            <div id="hudPhase" class="hud-phase" hidden></div>
+          </div>
+
+          <div class="scrubber" aria-label="Playback progress">
+            <div class="scrubber__track">
+              <div id="timelineSplitMark" class="scrubber__split" title="Orb reveal split at 14.2 s"></div>
+              <div id="timelineFill" class="scrubber__fill"></div>
+            </div>
+            <span id="timeReadout" class="scrubber__time">00.0 / 19.4 s</span>
+          </div>
+
+          <div class="deck">
+            <div class="deck__top">
+              <div id="slotsGrid" class="slots-grid" role="group" aria-label="Ten crystal orb slots"></div>
+            </div>
+
+            <div class="deck__bottom">
+              <div class="btn-row">
+                <button id="playBtn" class="btn btn--primary" type="button" disabled>Play pull</button>
+                <button id="rollBtn" class="btn btn--secondary" type="button" disabled>Roll 10-pull</button>
+                <button id="skipBtn" class="btn btn--secondary" type="button" disabled>Skip to reveal</button>
+              </div>
+
+              <div class="deck__tools">
+                <label class="field-inline">
+                  <span class="field-inline__label">Outcome</span>
+                  <select id="outcomeSelect" class="field-select" aria-label="Stage outcome animation"></select>
+                </label>
+                <button id="recordBtn" class="btn btn--secondary" type="button" disabled>Save WebM</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="details" class="section-details">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>How pulls composite. <span class="muted">Zero server encoding.</span></h2>
+        </div>
+
+        <div class="spec-grid">
+          <article class="spec-card">
+            <h3>Pull rates</h3>
+            <p class="spec-body">Rolling a random 10-pull draws 3% for 4&#9733;, 8.5% for 3&#9733;, and 88.5% for 2&#9733;, with slot 10 guaranteed at 3&#9733; or higher and a 3&#9733;&rarr;4&#9733; flip chance on 4&#9733; pulls.</p>
+            <dl class="spec-list">
+              <div><dt>4&#9733; rate</dt><dd>3.0%</dd></div>
+              <div><dt>3&#9733; rate</dt><dd>8.5%</dd></div>
+              <div><dt>2&#9733; rate</dt><dd>88.5%</dd></div>
+              <div><dt>Slot 10 floor</dt><dd>3&#9733;+</dd></div>
+            </dl>
+          </article>
+
+          <article class="spec-card">
+            <h3>Layered pipeline</h3>
+            <p class="spec-body">Each run streams a 14.2 s outcome intro straight into a 5.2 s empty reveal base, then draws 10 cropped VP9-alpha orb layers onto one 720p canvas in lockstep.</p>
+            <dl class="spec-list">
+              <div><dt>Resolution</dt><dd>1280&times;720 &middot; 30 fps</dd></div>
+              <div><dt>Reveal split</dt><dd>14.20 s</dd></div>
+              <div><dt>Asset pack</dt><dd>49.0 MB total</dd></div>
+              <div><dt>Outcomes</dt><dd>r02, r03, r04, flip</dd></div>
+            </dl>
+          </article>
+
+          <article class="spec-card">
+            <h3>Keyboard controls</h3>
+            <p class="spec-body">Click any slot tile above to cycle its rarity between 2&#9733;, 3&#9733;, and 4&#9733;, or drive playback straight from the keyboard while the tab is focused.</p>
+            <dl class="spec-list">
+              <div><dt>Play or replay</dt><dd><kbd>Space</kbd></dd></div>
+              <div><dt>Randomize pull</dt><dd><kbd>R</kbd></dd></div>
+              <div><dt>Skip to reveal</dt><dd><kbd>S</kbd></dd></div>
+              <div><dt>Desktop renderer</dt><dd><a class="link" href="https://github.com/meizugi/SekaiMisc" target="_blank" rel="noreferrer">SekaiMisc</a></dd></div>
+            </dl>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer__inner">
+      <div class="footer__brand">
+        <span class="mark" aria-hidden="true"></span>
+        <span>GachaAnim</span>
+      </div>
+      <p class="footer__note">Fan-made client-side renderer for Project SEKAI pull animations. Original assets belong to SEGA and Colorful Palette.</p>
+      <div class="footer__links">
+        <a class="link" href="https://github.com/meizugi/GachaAnim" target="_blank" rel="noreferrer">Repository</a>
+        <a class="link" href="https://github.com/meizugi/SekaiMisc" target="_blank" rel="noreferrer">SekaiMisc</a>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
