@@ -1,6 +1,6 @@
 // GachaAnim — client-side layered Project SEKAI 3D pull renderer (video-only).
-// Composites intro_<outcome>.mp4 -> reveal_base_<outcome>.mp4 + 10 cropped VP9-alpha
-// orbs/slotXX_rY.webm overlays on one 1280x720 <canvas>.
+// Composites assets/intro_<outcome>.mp4 -> assets/reveal_base_<outcome>.mp4 + 10 cropped
+// VP9-alpha orbs/slotXX_rY.webm overlays on one 1280x720 <canvas>.
 
 const OUTCOME_LABELS = {
   auto: "Auto (by pull)",
@@ -36,6 +36,7 @@ const ctx = dom.canvas.getContext("2d", { alpha: false });
 
 const state = {
   assetsBase: ".",
+  videoSubdir: "assets",
   manifest: null,
   availableOutcomes: [],
   availableSlotRarities: Array.from({ length: 10 }, () => []),
@@ -94,18 +95,31 @@ function parseAvailableOrbs(manifest) {
   return perSlot.map((set) => [...set].sort((a, b) => a - b));
 }
 
+function outcomeVideoUrl(kind, key) {
+  const rel = state.videoSubdir ? `${state.videoSubdir}/${kind}_${key}.mp4` : `${kind}_${key}.mp4`;
+  return joinUrl(state.assetsBase, rel);
+}
+
 async function detectOutcomes(base) {
-  const found = [];
-  await Promise.all(
-    OUTCOME_KEYS.map(async (key) => {
-      const [hasIntro, hasReveal] = await Promise.all([
-        headOk(joinUrl(base, `intro_${key}.mp4`)),
-        headOk(joinUrl(base, `reveal_base_${key}.mp4`)),
-      ]);
-      if (hasIntro && hasReveal) found.push(key);
-    })
-  );
-  return OUTCOME_KEYS.filter((k) => found.includes(k));
+  // Prefer assets/ subfolder, fall back to root for flat asset packs
+  for (const subdir of ["assets", ""]) {
+    const found = [];
+    await Promise.all(
+      OUTCOME_KEYS.map(async (key) => {
+        const prefix = subdir ? `${subdir}/` : "";
+        const [hasIntro, hasReveal] = await Promise.all([
+          headOk(joinUrl(base, `${prefix}intro_${key}.mp4`)),
+          headOk(joinUrl(base, `${prefix}reveal_base_${key}.mp4`)),
+        ]);
+        if (hasIntro && hasReveal) found.push(key);
+      })
+    );
+    if (found.length > 0) {
+      state.videoSubdir = subdir;
+      return OUTCOME_KEYS.filter((k) => found.includes(k));
+    }
+  }
+  return [];
 }
 
 function resolveOutcomeForPull(pull, allowFlip = false) {
@@ -299,7 +313,7 @@ function startRecordingCapture() {
 async function drawStillPreview() {
   if (!state.manifest) return;
   try {
-    const preview = makeVideo(joinUrl(state.assetsBase, `reveal_base_${state.resolvedOutcome}.mp4`));
+    const preview = makeVideo(outcomeVideoUrl("reveal_base", state.resolvedOutcome));
     await waitVideoReady(preview);
     preview.currentTime = 3.2;
     await new Promise((resolve) => {
@@ -332,8 +346,8 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   setButtonsForPlayback(false);
 
   const orbStart = Number(state.manifest.orbStart ?? 14.2);
-  const intro = makeVideo(joinUrl(state.assetsBase, `intro_${outcome}.mp4`));
-  const reveal = makeVideo(joinUrl(state.assetsBase, `reveal_base_${outcome}.mp4`));
+  const intro = makeVideo(outcomeVideoUrl("intro", outcome));
+  const reveal = makeVideo(outcomeVideoUrl("reveal_base", outcome));
   const orbs = state.pull.map((rarity, slot) => {
     const key = `slot${String(slot).padStart(2, "0")}_r${rarity}`;
     const meta = state.manifest.orbs[key];

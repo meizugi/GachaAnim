@@ -4,7 +4,7 @@ Client-side **Project SEKAI** 3D gacha pull animation renderer hosted on GitHub 
 
 ## How It Works
 
-Instead of encoding video on a server, the page streams a pre-rendered `14.20 s` outcome intro (`intro_<outcome>.mp4`) straight into a `5.20 s` empty reveal base (`reveal_base_<outcome>.mp4`) and composites 10 tight-cropped transparent VP9-alpha orb layers (`orbs/slot00_r2.webm` .. `slot09_r4.webm`) onto a single `1280x720` `<canvas>` at 30 fps (video-only).
+Instead of encoding video on a server, the page streams a pre-rendered `14.20 s` outcome intro (`assets/intro_<outcome>.mp4`) straight into a `5.20 s` empty reveal base (`assets/reveal_base_<outcome>.mp4`) and composites 10 tight-cropped transparent VP9-alpha orb layers (`orbs/slot00_r2.webm` .. `slot09_r4.webm`) onto a single `1280x720` `<canvas>` at 30 fps (video-only).
 
 - **4 outcomes:** `r02` (2★ Blue), `r03` (3★ Gold), `r04` (4★ Rainbow), `r03_r04` (3★→4★ Flip)
 - **30 orb layers:** every slot (`0..9`) × every rarity (`2★`, `3★`, `4★`)
