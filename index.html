@@ -4,12 +4,12 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>GachaAnim — Project SEKAI 3D pull renderer</title>
-  <meta name="description" content="Browser-based Project SEKAI 3D gacha pull renderer. Randomize 10-pulls, customize each crystal orb, and play all four rarity outcomes at 720p 30 fps." />
+  <meta name="description" content="Browser-based Project SEKAI 3D gacha pull renderer at 720p 30 fps." />
   <meta name="page-type" content="software" />
   <meta name="site-kind" content="gaming" />
   <meta name="theme-color" content="#0a0d14" />
   <meta property="og:title" content="GachaAnim — Project SEKAI 3D pull renderer" />
-  <meta property="og:description" content="Client-side 720p 30 fps layered 10-pull animation player with 4 outcomes and 30 crystal orb overlays." />
+  <meta property="og:description" content="Client-side 720p 30 fps Project SEKAI 3D pull renderer." />
   <meta property="og:type" content="website" />
   <meta property="og:image" content="./assets/share.jpg" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -27,11 +27,6 @@
         <span class="mark" aria-hidden="true"></span>
         <span class="brand__name">GachaAnim</span>
       </a>
-      <nav class="nav__links" aria-label="Primary">
-        <a class="nav__link" href="#player">Player</a>
-        <a class="nav__link" href="#details">Specs</a>
-        <a class="nav__link" href="https://github.com/meizugi/GachaAnim" target="_blank" rel="noreferrer">GitHub</a>
-      </nav>
       <button id="navRollBtn" class="btn btn--primary" type="button" disabled>Roll 10-pull</button>
     </div>
   </header>
@@ -41,11 +36,8 @@
       <div class="wrap">
         <div class="hero__head">
           <div class="hero__copy">
-            <h1>Project SEKAI 3D pull renderer. <span class="muted">Live in your browser.</span></h1>
-            <p class="hero__fact">720p 30 fps &middot; 4 rarity outcomes &middot; 30 transparent crystal orb layers &middot; video-only</p>
-          </div>
-          <div class="hero__meta">
-            <span id="assetBadge" class="meta-pill">Loading pack&hellip;</span>
+            <h1>Project SEKAI 3D pull renderer.</h1>
+            <p class="hero__fact">720p 30 fps &middot; For higher-quality desktop renders, see <a class="link" href="https://github.com/meizugi/SekaiMisc" target="_blank" rel="noreferrer">SekaiMisc</a>.</p>
           </div>
         </div>
 
@@ -94,49 +86,6 @@
               </div>
             </div>
           </div>
-        </div>
-      </div>
-    </section>
-
-    <section id="details" class="section-details">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>How pulls composite. <span class="muted">Zero server encoding.</span></h2>
-        </div>
-
-        <div class="spec-grid">
-          <article class="spec-card">
-            <h3>Pull rates</h3>
-            <p class="spec-body">Rolling a random 10-pull draws 3% for 4&#9733;, 8.5% for 3&#9733;, and 88.5% for 2&#9733;, with slot 10 guaranteed at 3&#9733; or higher and a 3&#9733;&rarr;4&#9733; flip chance on 4&#9733; pulls.</p>
-            <dl class="spec-list">
-              <div><dt>4&#9733; rate</dt><dd>3.0%</dd></div>
-              <div><dt>3&#9733; rate</dt><dd>8.5%</dd></div>
-              <div><dt>2&#9733; rate</dt><dd>88.5%</dd></div>
-              <div><dt>Slot 10 floor</dt><dd>3&#9733;+</dd></div>
-            </dl>
-          </article>
-
-          <article class="spec-card">
-            <h3>Layered pipeline</h3>
-            <p class="spec-body">Each run streams a 14.2 s outcome intro straight into a 5.2 s empty reveal base, then draws 10 cropped VP9-alpha orb layers onto one 720p canvas in lockstep.</p>
-            <dl class="spec-list">
-              <div><dt>Resolution</dt><dd>1280&times;720 &middot; 30 fps</dd></div>
-              <div><dt>Reveal split</dt><dd>14.20 s</dd></div>
-              <div><dt>Asset pack</dt><dd>49.0 MB total</dd></div>
-              <div><dt>Outcomes</dt><dd>r02, r03, r04, flip</dd></div>
-            </dl>
-          </article>
-
-          <article class="spec-card">
-            <h3>Keyboard controls</h3>
-            <p class="spec-body">Click any slot tile above to cycle its rarity between 2&#9733;, 3&#9733;, and 4&#9733;, or drive playback straight from the keyboard while the tab is focused.</p>
-            <dl class="spec-list">
-              <div><dt>Play or replay</dt><dd><kbd>Space</kbd></dd></div>
-              <div><dt>Randomize pull</dt><dd><kbd>R</kbd></dd></div>
-              <div><dt>Skip to reveal</dt><dd><kbd>S</kbd></dd></div>
-              <div><dt>Desktop renderer</dt><dd><a class="link" href="https://github.com/meizugi/SekaiMisc" target="_blank" rel="noreferrer">SekaiMisc</a></dd></div>
-            </dl>
-          </article>
         </div>
       </div>
     </section>

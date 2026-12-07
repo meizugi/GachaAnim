@@ -19,7 +19,6 @@ const dom = {
   playCenterBtn: document.getElementById("playCenterBtn"),
   playCenterText: document.getElementById("playCenterText"),
   hudPhase: document.getElementById("hudPhase"),
-  assetBadge: document.getElementById("assetBadge"),
   outcomeSelect: document.getElementById("outcomeSelect"),
   slotsGrid: document.getElementById("slotsGrid"),
   playBtn: document.getElementById("playBtn"),
@@ -511,9 +510,6 @@ async function init() {
     }
     dom.outcomeSelect.value = "auto";
 
-    const totalOrbs = Object.keys(manifest.orbs || {}).length;
-    dom.assetBadge.textContent = `${dom.canvas.width}×${dom.canvas.height} · ${state.availableOutcomes.length} outcomes · ${totalOrbs} orbs`;
-
     renderSlots();
     updateTimeUi(0, TOTAL_DURATION);
 
@@ -527,7 +523,6 @@ async function init() {
 
     drawStillPreview();
   } catch {
-    dom.assetBadge.textContent = "Pack unavailable";
     dom.playCenterText.textContent = "Assets missing";
   }
 }
