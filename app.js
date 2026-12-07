@@ -1,6 +1,6 @@
 // GachaAnim — client-side layered Project SEKAI 3D pull renderer (video-only).
-// Composites assets/intro_<outcome>.mp4 -> assets/reveal_base_<outcome>.mp4 + 10 cropped
-// VP9-alpha orbs/slotXX_rY.webm overlays on one 1280x720 <canvas>.
+// Composites hardware-decoded H.264 intro_<outcome>.mp4 -> reveal_base_<outcome>.mp4 +
+// up to 3 H.264 premultiplied-RGB + Alpha orb atlases (assets/orbs_r{2,3,4}.mp4) via WebGL.
 
 const OUTCOME_LABELS = {
   auto: "Auto (by pull)",
@@ -11,10 +11,12 @@ const OUTCOME_LABELS = {
 };
 
 const OUTCOME_KEYS = ["r04", "r03_r04", "r03", "r02"];
+const RARITY_KEYS = [2, 3, 4];
 const TOTAL_DURATION = 19.4;
 
 const dom = {
   canvas: document.getElementById("stageCanvas"),
+  stageFrame: document.querySelector(".stage-frame"),
   overlayPrompt: document.getElementById("overlayPrompt"),
   playCenterBtn: document.getElementById("playCenterBtn"),
   playCenterText: document.getElementById("playCenterText"),
@@ -31,19 +33,252 @@ const dom = {
   timeReadout: document.getElementById("timeReadout"),
 };
 
-const ctx = dom.canvas.getContext("2d", { alpha: false });
+// ---------------------------------------------------------------------------
+// WebGL GPU compositor (premultiplied-alpha RGB+Alpha packed H.264 atlases)
+// ---------------------------------------------------------------------------
 
-// In-memory Blob URL cache so every MP4/WebM downloads completely once and plays from RAM
-// with zero mid-reveal network stalls or first-play flickering.
+const VERT_SRC = `
+attribute vec2 a_pos;
+uniform vec2 u_res;
+uniform vec4 u_dst;
+uniform vec4 u_uv;
+varying vec2 v_uv;
+void main() {
+  vec2 px = u_dst.xy + a_pos * u_dst.zw;
+  vec2 clip = (px / u_res) * 2.0 - 1.0;
+  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
+  v_uv = u_uv.xy + a_pos * u_uv.zw;
+}
+`;
+
+const BASE_FRAG_SRC = `
+precision mediump float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 1.0);
+}
+`;
+
+const ATLAS_FRAG_SRC = `
+precision mediump float;
+uniform sampler2D u_tex;
+varying vec2 v_uv;
+void main() {
+  float a = texture2D(u_tex, vec2(v_uv.x + 0.5, v_uv.y)).g;
+  if (a <= 0.006) discard;
+  vec3 rgb = texture2D(u_tex, v_uv).rgb;
+  gl_FragColor = vec4(rgb, a);
+}
+`;
+
+function compileShader(gl, type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh) || "Shader compile error";
+    gl.deleteShader(sh);
+    throw new Error(log);
+  }
+  return sh;
+}
+
+function linkProgram(gl, vsSrc, fsSrc) {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || "Program link error";
+    gl.deleteProgram(prog);
+    throw new Error(log);
+  }
+  return prog;
+}
+
+function createVideoTexture(gl) {
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return tex;
+}
+
+class StageCompositor {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.gl = null;
+    this.quadBuf = null;
+    this.baseProg = null;
+    this.atlasProg = null;
+    this.baseLoc = null;
+    this.atlasLoc = null;
+    this.baseTex = null;
+    this.atlasTextures = new Map(); // rarity -> WebGLTexture
+    this.contextLost = false;
+    this.initGL();
+
+    canvas.addEventListener("webglcontextlost", (ev) => {
+      ev.preventDefault();
+      this.contextLost = true;
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      this.contextLost = false;
+      this.initGL();
+    });
+  }
+
+  initGL() {
+    const opts = {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+      powerPreference: "high-performance",
+    };
+    const gl = this.canvas.getContext("webgl", opts) || this.canvas.getContext("experimental-webgl", opts);
+    if (!gl) {
+      throw new Error("WebGL is not available in this browser.");
+    }
+    this.gl = gl;
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+
+    const verts = new Float32Array([0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 1]);
+    this.quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+
+    this.baseProg = linkProgram(gl, VERT_SRC, BASE_FRAG_SRC);
+    this.atlasProg = linkProgram(gl, VERT_SRC, ATLAS_FRAG_SRC);
+
+    this.baseLoc = {
+      pos: gl.getAttribLocation(this.baseProg, "a_pos"),
+      res: gl.getUniformLocation(this.baseProg, "u_res"),
+      dst: gl.getUniformLocation(this.baseProg, "u_dst"),
+      uv: gl.getUniformLocation(this.baseProg, "u_uv"),
+      tex: gl.getUniformLocation(this.baseProg, "u_tex"),
+    };
+    this.atlasLoc = {
+      pos: gl.getAttribLocation(this.atlasProg, "a_pos"),
+      res: gl.getUniformLocation(this.atlasProg, "u_res"),
+      dst: gl.getUniformLocation(this.atlasProg, "u_dst"),
+      uv: gl.getUniformLocation(this.atlasProg, "u_uv"),
+      tex: gl.getUniformLocation(this.atlasProg, "u_tex"),
+    };
+
+    this.baseTex = createVideoTexture(gl);
+    this.atlasTextures.clear();
+    for (const r of RARITY_KEYS) {
+      this.atlasTextures.set(r, createVideoTexture(gl));
+    }
+  }
+
+  clear() {
+    if (this.contextLost || !this.gl) return;
+    const gl = this.gl;
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.clearColor(5 / 255, 7 / 255, 12 / 255, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  uploadVideoTexture(tex, video) {
+    if (this.contextLost || !this.gl) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  }
+
+  drawBaseVideo(video, { upload = true } = {}) {
+    if (this.contextLost || !this.gl) return;
+    const gl = this.gl;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    gl.viewport(0, 0, w, h);
+    gl.disable(gl.BLEND);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.baseTex);
+    if (upload && video && video.readyState >= 2 && video.videoWidth > 0) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    }
+
+    gl.useProgram(this.baseProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.enableVertexAttribArray(this.baseLoc.pos);
+    gl.vertexAttribPointer(this.baseLoc.pos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform2f(this.baseLoc.res, w, h);
+    gl.uniform4f(this.baseLoc.dst, 0, 0, w, h);
+    gl.uniform4f(this.baseLoc.uv, 0, 0, 1, 1);
+    gl.uniform1i(this.baseLoc.tex, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+
+  beginAtlasPass() {
+    if (this.contextLost || !this.gl) return;
+    const gl = this.gl;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    gl.viewport(0, 0, w, h);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(this.atlasProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.enableVertexAttribArray(this.atlasLoc.pos);
+    gl.vertexAttribPointer(this.atlasLoc.pos, 2, gl.FLOAT, false, 0, 0);
+    gl.uniform2f(this.atlasLoc.res, w, h);
+    gl.uniform1i(this.atlasLoc.tex, 0);
+  }
+
+  drawAtlasQuad(rarity, dx, dy, dw, dh, ax, ay, tw, th, atlasW, atlasH) {
+    if (this.contextLost || !this.gl) return;
+    const tex = this.atlasTextures.get(rarity);
+    if (!tex) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+
+    // Half-texel inset keeps linear sampling strictly inside [ax..ax+tw, ay..ay+th]
+    const insetX = tw > 2 ? 0.5 : 0;
+    const insetY = th > 2 ? 0.5 : 0;
+    const u0 = (ax + insetX) / atlasW;
+    const v0 = (ay + insetY) / atlasH;
+    const uw = (tw - insetX * 2) / atlasW;
+    const vh = (th - insetY * 2) / atlasH;
+
+    gl.uniform4f(this.atlasLoc.dst, dx, dy, dw, dh);
+    gl.uniform4f(this.atlasLoc.uv, u0, v0, uw, vh);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+}
+
+const compositor = new StageCompositor(dom.canvas);
+
+// ---------------------------------------------------------------------------
+// Hardware-decoded video pool (5 videos total, mounted IN-VIEWPORT behind canvas)
+// ---------------------------------------------------------------------------
+
+// In-memory Blob URL cache so every MP4 downloads completely once and plays from RAM.
 const blobUrlCache = new Map(); // url -> Promise<string>
 
-// Mount pooled <video> elements inside a hidden DOM container so mobile Safari/Chrome never
-// throttle or skip decoding detached video elements.
+// Mount pooled <video> elements inside .stage-frame behind the opaque canvas so Chromium,
+// Android Chrome, and iOS Safari keep them in-viewport and never throttle video decoding.
 const mediaPoolHost = document.createElement("div");
+mediaPoolHost.className = "media-pool-host";
 mediaPoolHost.setAttribute("aria-hidden", "true");
-mediaPoolHost.style.cssText =
-  "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.001;overflow:hidden;pointer-events:none;";
-document.body.appendChild(mediaPoolHost);
+(dom.stageFrame || document.body).prepend(mediaPoolHost);
 
 function createPooledVideo() {
   const v = document.createElement("video");
@@ -59,14 +294,22 @@ function createPooledVideo() {
   return v;
 }
 
-// Persistent pool of 12 blessed <video> elements (intro, reveal, 10 orbs) so mobile browsers
-// keep user-gesture playback permission across the 14.2 s intro -> reveal handoff.
+// Persistent pool of 5 blessed <video> elements (intro, reveal, and at most 3 rarity atlases).
+// During reveal only 2 to 4 hardware H.264 streams decode simultaneously.
 const mediaPool = {
   intro: createPooledVideo(),
   reveal: createPooledVideo(),
-  orbs: Array.from({ length: 10 }, () => createPooledVideo()),
+  atlases: {
+    2: createPooledVideo(),
+    3: createPooledVideo(),
+    4: createPooledVideo(),
+  },
   unlocked: false,
 };
+
+function allPooledVideos() {
+  return [mediaPool.intro, mediaPool.reveal, mediaPool.atlases[2], mediaPool.atlases[3], mediaPool.atlases[4]];
+}
 
 const state = {
   assetsBase: ".",
@@ -80,7 +323,7 @@ const state = {
   phase: "idle", // idle | loading | intro | reveal | done
   rafId: 0,
   runToken: 0,
-  activeOrbs: [],
+  activeAtlases: new Map(), // rarity -> atlas playback state
   recorder: null,
   recordedChunks: [],
 };
@@ -117,16 +360,15 @@ async function detectAssetsBase() {
   throw new Error("Could not load orb_manifest.json.");
 }
 
-function parseAvailableOrbs(manifest) {
-  const perSlot = Array.from({ length: 10 }, () => new Set());
-  for (const entry of Object.values(manifest.orbs || {})) {
-    const s = Number(entry.slot);
-    const r = Number(entry.rarity);
-    if (s >= 0 && s < 10 && (r === 2 || r === 3 || r === 4)) {
-      perSlot[s].add(r);
-    }
+function parseAvailableRarities(manifest) {
+  if (manifest.version === 2 && manifest.atlases) {
+    const rarities = Object.keys(manifest.atlases)
+      .map(Number)
+      .filter((r) => r === 2 || r === 3 || r === 4)
+      .sort((a, b) => a - b);
+    return Array.from({ length: 10 }, () => [...rarities]);
   }
-  return perSlot.map((set) => [...set].sort((a, b) => a - b));
+  throw new Error("Unsupported orb_manifest.json format (expected v2 atlas manifest).");
 }
 
 function outcomeVideoUrl(kind, key) {
@@ -189,13 +431,12 @@ function fetchBlobUrl(url) {
   return pending;
 }
 
-// Synchronously touch every pooled <video> inside a user click/keypress so mobile Safari/Chrome
-// bless all 12 elements before any async fetch/decode work runs.
+// Synchronously touch all 5 pooled <video> elements inside a user gesture so mobile Safari/Chrome
+// preserve playback permission across the 14.2 s intro -> reveal handoff.
 function unlockMediaPoolSync() {
   if (mediaPool.unlocked) return;
   mediaPool.unlocked = true;
-  const all = [mediaPool.intro, mediaPool.reveal, ...mediaPool.orbs];
-  for (const v of all) {
+  for (const v of allPooledVideos()) {
     try {
       v.muted = true;
       const p = v.play();
@@ -249,7 +490,6 @@ function loadPooledVideo(video, blobUrl, { waitThrough = true } = {}) {
         done();
         return;
       }
-      // On some mobile decoders readyState stays at 2 until play(); don't hang forever
       clearTimeout(fallbackTimer);
       fallbackTimer = setTimeout(done, 450);
     };
@@ -306,12 +546,27 @@ function seekVideoZero(video) {
   });
 }
 
+function cancelAtlasFrameCallbacks() {
+  for (const a of state.activeAtlases.values()) {
+    if (a.rvfcId && typeof a.video.cancelVideoFrameCallback === "function") {
+      try {
+        a.video.cancelVideoFrameCallback(a.rvfcId);
+      } catch {
+        // ignore
+      }
+      a.rvfcId = 0;
+    }
+  }
+}
+
 function stopCurrentPlayback() {
   state.runToken++;
   if (state.rafId) {
     cancelAnimationFrame(state.rafId);
     state.rafId = 0;
   }
+  cancelAtlasFrameCallbacks();
+
   if (state.recorder && state.recorder.state !== "inactive") {
     try {
       state.recorder.stop();
@@ -323,8 +578,7 @@ function stopCurrentPlayback() {
   dom.recordBtn.classList.remove("btn--recording");
   dom.recordBtn.textContent = "Save WebM";
 
-  const all = [mediaPool.intro, mediaPool.reveal, ...mediaPool.orbs];
-  for (const v of all) {
+  for (const v of allPooledVideos()) {
     try {
       v.pause();
       v.playbackRate = 1;
@@ -332,7 +586,7 @@ function stopCurrentPlayback() {
       // ignore
     }
   }
-  state.activeOrbs = [];
+  state.activeAtlases.clear();
   dom.hudPhase.hidden = true;
 }
 
@@ -459,15 +713,14 @@ async function drawStillPreview() {
       );
     });
     if (state.phase === "idle" && preview.videoWidth > 0) {
-      ctx.drawImage(preview, 0, 0, dom.canvas.width, dom.canvas.height);
+      compositor.drawBaseVideo(preview, { upload: true });
     }
     preview.removeAttribute("src");
     preview.load();
     preview.remove();
   } catch {
     if (state.phase === "idle") {
-      ctx.fillStyle = "#05070c";
-      ctx.fillRect(0, 0, dom.canvas.width, dom.canvas.height);
+      compositor.clear();
     }
   }
 }
@@ -489,25 +742,37 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   dom.playCenterBtn.disabled = true;
   setButtonsForPlayback(false);
 
-  const orbStart = Number(state.manifest.orbStart ?? 14.2);
+  const manifest = state.manifest;
+  const orbStart = Number(manifest.orbStart ?? 14.2);
+  const fps = Number(manifest.fps || 60);
+  const frameCount = Number(manifest.frameCount || 311);
+  const atlasW = Number(manifest.atlasWidth || 1920);
+  const atlasH = Number(manifest.atlasHeight || 1080);
+  const slotLayout = Array.from({ length: 10 }, (_, s) => manifest.slots[String(s)]);
+
   const introUrl = outcomeVideoUrl("intro", outcome);
   const revealUrl = outcomeVideoUrl("reveal_base", outcome);
-  const orbSpecs = state.pull.map((rarity, slot) => {
-    const key = `slot${String(slot).padStart(2, "0")}_r${rarity}`;
-    const meta = state.manifest.orbs[key];
-    if (!meta) throw new Error(`Missing orb layer ${key}`);
-    return { meta, url: joinUrl(state.assetsBase, meta.file), video: mediaPool.orbs[slot] };
+
+  // Only load the unique rarity atlases actually present in this 10-pull (1 to 3 H.264 streams).
+  const neededRarities = [...new Set(state.pull)].sort((a, b) => a - b);
+  const atlasSpecs = neededRarities.map((rarity) => {
+    const entry = manifest.atlases[String(rarity)];
+    if (!entry) throw new Error(`Missing orb atlas for rarity ${rarity}`);
+    return {
+      rarity,
+      url: joinUrl(state.assetsBase, entry.file),
+      tracks: Array.from({ length: 10 }, (_, s) => entry.tracks[String(s)]),
+      video: mediaPool.atlases[rarity],
+    };
   });
 
-  // Download every needed layer completely into RAM before playback begins so low-end / mobile
-  // devices never suffer mid-reveal network stalls, missing orbs, or first-play flickering.
   const urlsToFetch = startAtReveal
-    ? [revealUrl, ...orbSpecs.map((o) => o.url)]
-    : [introUrl, revealUrl, ...orbSpecs.map((o) => o.url)];
+    ? [revealUrl, ...atlasSpecs.map((a) => a.url)]
+    : [introUrl, revealUrl, ...atlasSpecs.map((a) => a.url)];
 
   let loadedCount = 0;
   const totalCount = urlsToFetch.length;
-  dom.playCenterText.textContent = `Loading layers (0/${totalCount})…`;
+  dom.playCenterText.textContent = `Loading assets (0/${totalCount})…`;
 
   let fetched;
   try {
@@ -516,7 +781,7 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
         fetchBlobUrl(u).then((blobUrl) => {
           loadedCount++;
           if (token === state.runToken) {
-            dom.playCenterText.textContent = `Loading layers (${loadedCount}/${totalCount})…`;
+            dom.playCenterText.textContent = `Loading assets (${loadedCount}/${totalCount})…`;
           }
           return [u, blobUrl];
         })
@@ -538,28 +803,43 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   const intro = mediaPool.intro;
   const reveal = mediaPool.reveal;
 
-  // Per-orb frame cache so if a decoder briefly seeks or drops a frame, the last good frame
-  // stays visible instead of flickering blank.
-  const orbs = orbSpecs.map((spec) => {
-    const cacheCanvas = document.createElement("canvas");
-    cacheCanvas.width = spec.meta.w;
-    cacheCanvas.height = spec.meta.h;
-    return {
-      meta: spec.meta,
+  // Build per-rarity atlas state with exact requestVideoFrameCallback mediaTime tracking.
+  const activeAtlases = new Map();
+  for (const spec of atlasSpecs) {
+    activeAtlases.set(spec.rarity, {
+      rarity: spec.rarity,
       video: spec.video,
-      cacheCanvas,
-      cacheCtx: cacheCanvas.getContext("2d"),
-      hasCachedFrame: false,
+      tracks: spec.tracks,
+      hasPresented: false,
+      presentedTime: 0,
+      uploadedTime: -1,
+      uploadedFrameIdx: 0,
+      hasTexture: false,
       lastSeekAt: 0,
       lastKickAt: 0,
+      rvfcId: 0,
+    });
+  }
+  state.activeAtlases = activeAtlases;
+
+  // Bind requestVideoFrameCallback on each active atlas video so track coordinates ALWAYS match
+  // the exact decoded video frame currently presented in the GPU texture (zero frame-slip jitter).
+  function watchAtlasFrames(atlasState) {
+    const v = atlasState.video;
+    if (typeof v.requestVideoFrameCallback !== "function") return;
+    const onFrame = (_now, metadata) => {
+      if (token !== state.runToken) return;
+      atlasState.presentedTime = metadata.mediaTime;
+      atlasState.hasPresented = true;
+      atlasState.rvfcId = v.requestVideoFrameCallback(onFrame);
     };
-  });
-  state.activeOrbs = orbs;
+    atlasState.rvfcId = v.requestVideoFrameCallback(onFrame);
+  }
 
   try {
     const decodeJobs = [
       loadPooledVideo(reveal, blobByUrl.get(revealUrl), { waitThrough: true }),
-      ...orbSpecs.map((o) => loadPooledVideo(o.video, blobByUrl.get(o.url), { waitThrough: true })),
+      ...atlasSpecs.map((a) => loadPooledVideo(a.video, blobByUrl.get(a.url), { waitThrough: true })),
     ];
     if (!startAtReveal) {
       decodeJobs.unshift(loadPooledVideo(intro, blobByUrl.get(introUrl), { waitThrough: true }));
@@ -568,7 +848,7 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     await Promise.all([
       !startAtReveal ? seekVideoZero(intro) : Promise.resolve(),
       seekVideoZero(reveal),
-      ...orbs.map((o) => seekVideoZero(o.video)),
+      ...atlasSpecs.map((a) => seekVideoZero(a.video)),
     ]);
   } catch {
     if (token !== state.runToken) return;
@@ -595,6 +875,8 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   }
 
   let revealStarted = false;
+  let lastIntroTime = -1;
+  let lastRevealTime = -1;
 
   async function enterReveal() {
     if (revealStarted || token !== state.runToken) return;
@@ -610,21 +892,27 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
       // ignore
     }
 
-    for (const o of orbs) {
-      o.hasCachedFrame = false;
-      o.cacheCtx.clearRect(0, 0, o.meta.w, o.meta.h);
-      o.video.playbackRate = 1;
+    lastRevealTime = -1;
+    for (const a of activeAtlases.values()) {
+      a.hasPresented = false;
+      a.presentedTime = 0;
+      a.uploadedTime = -1;
+      a.uploadedFrameIdx = 0;
+      a.hasTexture = false;
+      a.video.playbackRate = 1;
+      watchAtlasFrames(a);
     }
 
-    // Start reveal base and all 10 RAM-cached orbs together.
+    // Start reveal base + 1..3 RAM-cached hardware H.264 atlases simultaneously.
     await Promise.all([
       reveal.play().catch(() => {}),
-      ...orbs.map((o) => o.video.play().catch(() => {})),
+      ...[...activeAtlases.values()].map((a) => a.video.play().catch(() => {})),
     ]);
   }
 
   function finishPlayback() {
     if (token !== state.runToken) return;
+    cancelAtlasFrameCallbacks();
     state.phase = "done";
     updateTimeUi(totalDur, totalDur);
     dom.hudPhase.hidden = true;
@@ -648,39 +936,45 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
 
     if (state.phase === "intro") {
       if (intro.readyState >= 2 && intro.videoWidth > 0) {
-        ctx.drawImage(intro, 0, 0, dom.canvas.width, dom.canvas.height);
+        const t = intro.currentTime;
+        compositor.drawBaseVideo(intro, { upload: t !== lastIntroTime });
+        lastIntroTime = t;
       }
       updateTimeUi(intro.currentTime, totalDur);
       if (intro.ended || (intro.duration && intro.currentTime >= intro.duration - 0.015)) {
         enterReveal();
       }
     } else if (state.phase === "reveal") {
-      if (reveal.readyState >= 2 && reveal.videoWidth > 0) {
-        ctx.drawImage(reveal, 0, 0, dom.canvas.width, dom.canvas.height);
-      }
+      const revealReady = reveal.readyState >= 2 && reveal.videoWidth > 0;
       const refTime = reveal.currentTime;
-      for (const o of orbs) {
-        const v = o.video;
+      if (revealReady) {
+        compositor.drawBaseVideo(reveal, { upload: refTime !== lastRevealTime });
+        lastRevealTime = refTime;
+      } else {
+        compositor.drawBaseVideo(reveal, { upload: false });
+      }
 
-        // If a mobile/low-end decoder paused or failed initial play(), kick it back into motion.
-        if (v.paused && !v.ended && now - o.lastKickAt > 250) {
-          o.lastKickAt = now;
+      // Sync and upload each active rarity atlas (1..3 textures max, only when frame advances).
+      for (const a of activeAtlases.values()) {
+        const v = a.video;
+
+        if (v.paused && !v.ended && now - a.lastKickAt > 250) {
+          a.lastKickAt = now;
           v.play().catch(() => {});
         }
 
-        // Smooth rate-nudge sync avoids VP9 keyframe seek flicker; only hard-seek on large drift.
         if (!v.ended && !v.seeking) {
-          const drift = refTime - v.currentTime; // positive = orb behind reveal
+          const drift = refTime - v.currentTime;
           const absDrift = Math.abs(drift);
-          if (absDrift > 0.35 && now - o.lastSeekAt > 650) {
-            o.lastSeekAt = now;
+          if (absDrift > 0.30 && now - a.lastSeekAt > 600) {
+            a.lastSeekAt = now;
             v.playbackRate = 1;
             try {
               v.currentTime = Math.min(v.duration || refTime, refTime);
             } catch {
               // ignore
             }
-          } else if (absDrift > 0.05) {
+          } else if (absDrift > 0.04) {
             v.playbackRate = drift > 0 ? 1.07 : 0.93;
           } else if (v.playbackRate !== 1) {
             v.playbackRate = 1;
@@ -688,13 +982,33 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
         }
 
         if (v.readyState >= 2 && !v.seeking && v.videoWidth > 0) {
-          o.cacheCtx.clearRect(0, 0, o.meta.w, o.meta.h);
-          o.cacheCtx.drawImage(v, 0, 0, o.meta.w, o.meta.h);
-          o.hasCachedFrame = true;
-          ctx.drawImage(v, o.meta.x, o.meta.y, o.meta.w, o.meta.h);
-        } else if (o.hasCachedFrame) {
-          ctx.drawImage(o.cacheCanvas, o.meta.x, o.meta.y, o.meta.w, o.meta.h);
+          const frameTime = a.hasPresented ? a.presentedTime : v.currentTime;
+          if (!a.hasTexture || frameTime !== a.uploadedTime) {
+            compositor.uploadVideoTexture(compositor.atlasTextures.get(a.rarity), v);
+            a.uploadedTime = frameTime;
+            a.uploadedFrameIdx = Math.min(frameCount - 1, Math.max(0, Math.round(frameTime * fps)));
+            a.hasTexture = true;
+          }
         }
+      }
+
+      // Composite all 10 orb slots in strict 0..9 order using each atlas's frame-locked track.
+      compositor.beginAtlasPass();
+      for (let slot = 0; slot < 10; slot++) {
+        const rarity = state.pull[slot];
+        const a = activeAtlases.get(rarity);
+        if (!a || !a.hasTexture) continue;
+        const track = a.tracks[slot];
+        const base = a.uploadedFrameIdx * 6;
+        const dw = track[base + 2];
+        const dh = track[base + 3];
+        const tw = track[base + 4];
+        const th = track[base + 5];
+        if (dw <= 0 || dh <= 0 || tw <= 0 || th <= 0) continue;
+        const dx = track[base];
+        const dy = track[base + 1];
+        const sl = slotLayout[slot];
+        compositor.drawAtlasQuad(rarity, dx, dy, dw, dh, sl.ax, sl.ay, tw, th, atlasW, atlasH);
       }
 
       updateTimeUi(orbStart + refTime, totalDur);
@@ -720,8 +1034,7 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
 }
 
 async function init() {
-  ctx.fillStyle = "#05070c";
-  ctx.fillRect(0, 0, dom.canvas.width, dom.canvas.height);
+  compositor.clear();
 
   try {
     const { base, manifest } = await detectAssetsBase();
@@ -730,7 +1043,7 @@ async function init() {
     dom.canvas.width = Number(manifest.width || 1280);
     dom.canvas.height = Number(manifest.height || 720);
 
-    state.availableSlotRarities = parseAvailableOrbs(manifest);
+    state.availableSlotRarities = parseAvailableRarities(manifest);
     state.availableOutcomes = await detectOutcomes(base);
     if (state.availableOutcomes.length === 0) {
       throw new Error("No outcome base videos found.");
