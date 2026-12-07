@@ -33,6 +33,41 @@ const dom = {
 
 const ctx = dom.canvas.getContext("2d", { alpha: false });
 
+// In-memory Blob URL cache so every MP4/WebM downloads completely once and plays from RAM
+// with zero mid-reveal network stalls or first-play flickering.
+const blobUrlCache = new Map(); // url -> Promise<string>
+
+// Mount pooled <video> elements inside a hidden DOM container so mobile Safari/Chrome never
+// throttle or skip decoding detached video elements.
+const mediaPoolHost = document.createElement("div");
+mediaPoolHost.setAttribute("aria-hidden", "true");
+mediaPoolHost.style.cssText =
+  "position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0.001;overflow:hidden;pointer-events:none;";
+document.body.appendChild(mediaPoolHost);
+
+function createPooledVideo() {
+  const v = document.createElement("video");
+  v.muted = true;
+  v.defaultMuted = true;
+  v.playsInline = true;
+  v.setAttribute("muted", "");
+  v.setAttribute("playsinline", "");
+  v.setAttribute("webkit-playsinline", "");
+  v.preload = "auto";
+  v.crossOrigin = "anonymous";
+  mediaPoolHost.appendChild(v);
+  return v;
+}
+
+// Persistent pool of 12 blessed <video> elements (intro, reveal, 10 orbs) so mobile browsers
+// keep user-gesture playback permission across the 14.2 s intro -> reveal handoff.
+const mediaPool = {
+  intro: createPooledVideo(),
+  reveal: createPooledVideo(),
+  orbs: Array.from({ length: 10 }, () => createPooledVideo()),
+  unlocked: false,
+};
+
 const state = {
   assetsBase: ".",
   videoSubdir: "assets",
@@ -45,7 +80,7 @@ const state = {
   phase: "idle", // idle | loading | intro | reveal | done
   rafId: 0,
   runToken: 0,
-  media: null,
+  activeOrbs: [],
   recorder: null,
   recordedChunks: [],
 };
@@ -100,7 +135,6 @@ function outcomeVideoUrl(kind, key) {
 }
 
 async function detectOutcomes(base) {
-  // Prefer assets/ subfolder, fall back to root for flat asset packs
   for (const subdir of ["assets", ""]) {
     const found = [];
     await Promise.all(
@@ -137,39 +171,138 @@ function resolveOutcomeForPull(pull, allowFlip = false) {
   return state.availableOutcomes[0] || "r04";
 }
 
-function makeVideo(src) {
-  const v = document.createElement("video");
-  v.src = src;
-  v.muted = true;
-  v.playsInline = true;
-  v.preload = "auto";
-  v.crossOrigin = "anonymous";
-  return v;
+function fetchBlobUrl(url) {
+  let pending = blobUrlCache.get(url);
+  if (!pending) {
+    pending = fetch(url)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+        return res.blob();
+      })
+      .then((blob) => URL.createObjectURL(blob))
+      .catch((err) => {
+        blobUrlCache.delete(url);
+        throw err;
+      });
+    blobUrlCache.set(url, pending);
+  }
+  return pending;
 }
 
-function waitVideoReady(video) {
+// Synchronously touch every pooled <video> inside a user click/keypress so mobile Safari/Chrome
+// bless all 12 elements before any async fetch/decode work runs.
+function unlockMediaPoolSync() {
+  if (mediaPool.unlocked) return;
+  mediaPool.unlocked = true;
+  const all = [mediaPool.intro, mediaPool.reveal, ...mediaPool.orbs];
+  for (const v of all) {
+    try {
+      v.muted = true;
+      const p = v.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => v.pause()).catch(() => {});
+      }
+    } catch {
+      // ignore empty-src play errors; interaction touch still registers on WebKit/Blink
+    }
+  }
+}
+
+function loadPooledVideo(video, blobUrl, { waitThrough = true } = {}) {
   return new Promise((resolve, reject) => {
-    if (video.readyState >= 2) {
+    const targetReady = waitThrough ? 3 : 2;
+    const sameSrc = video.dataset.blobSrc === blobUrl;
+
+    if (sameSrc && video.readyState >= targetReady) {
+      video.pause();
+      video.playbackRate = 1;
       resolve();
       return;
     }
-    const onOk = () => {
-      cleanup();
-      resolve();
-    };
-    const onErr = () => {
-      cleanup();
-      reject(new Error(`Failed to load ${video.src}`));
-    };
+
+    let settled = false;
+    let fallbackTimer = 0;
+
     const cleanup = () => {
-      video.removeEventListener("loadeddata", onOk);
-      video.removeEventListener("canplay", onOk);
+      clearTimeout(fallbackTimer);
+      video.removeEventListener("canplaythrough", onReady);
+      video.removeEventListener("canplay", onCanPlay);
+      video.removeEventListener("loadeddata", onLoadedData);
       video.removeEventListener("error", onErr);
     };
-    video.addEventListener("loadeddata", onOk, { once: true });
-    video.addEventListener("canplay", onOk, { once: true });
-    video.addEventListener("error", onErr, { once: true });
-    video.load();
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      video.pause();
+      video.playbackRate = 1;
+      resolve();
+    };
+
+    const onReady = () => done();
+    const onCanPlay = () => {
+      if (!waitThrough || video.readyState >= 3) done();
+    };
+    const onLoadedData = () => {
+      if (!waitThrough) {
+        done();
+        return;
+      }
+      // On some mobile decoders readyState stays at 2 until play(); don't hang forever
+      clearTimeout(fallbackTimer);
+      fallbackTimer = setTimeout(done, 450);
+    };
+    const onErr = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`Failed to decode ${blobUrl}`));
+    };
+
+    video.addEventListener("canplaythrough", onReady);
+    video.addEventListener("canplay", onCanPlay);
+    video.addEventListener("loadeddata", onLoadedData);
+    video.addEventListener("error", onErr);
+
+    if (!sameSrc) {
+      video.pause();
+      video.dataset.blobSrc = blobUrl;
+      video.src = blobUrl;
+      video.load();
+    } else if (video.readyState === 0) {
+      video.load();
+    } else if (video.readyState >= 2) {
+      onLoadedData();
+    }
+  });
+}
+
+function seekVideoZero(video) {
+  return new Promise((resolve) => {
+    if (video.readyState < 1) {
+      resolve();
+      return;
+    }
+    if (Math.abs(video.currentTime) < 0.004 && !video.seeking) {
+      resolve();
+      return;
+    }
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      video.removeEventListener("seeked", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, 300);
+    video.addEventListener("seeked", finish, { once: true });
+    try {
+      video.currentTime = 0;
+    } catch {
+      finish();
+    }
   });
 }
 
@@ -190,19 +323,16 @@ function stopCurrentPlayback() {
   dom.recordBtn.classList.remove("btn--recording");
   dom.recordBtn.textContent = "Save WebM";
 
-  if (state.media) {
-    const { intro, reveal, orbs } = state.media;
-    for (const v of [intro, reveal, ...orbs.map((o) => o.video)]) {
-      try {
-        v.pause();
-        v.removeAttribute("src");
-        v.load();
-      } catch {
-        // ignore
-      }
+  const all = [mediaPool.intro, mediaPool.reveal, ...mediaPool.orbs];
+  for (const v of all) {
+    try {
+      v.pause();
+      v.playbackRate = 1;
+    } catch {
+      // ignore
     }
-    state.media = null;
   }
+  state.activeOrbs = [];
   dom.hudPhase.hidden = true;
 }
 
@@ -276,7 +406,7 @@ function startRecordingCapture() {
   if (typeof MediaRecorder === "undefined" || !dom.canvas.captureStream) {
     return null;
   }
-  const fps = Number(state.manifest?.fps || 30);
+  const fps = Number(state.manifest?.fps || 60);
   const stream = dom.canvas.captureStream(fps);
   const mime =
     ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) =>
@@ -284,7 +414,7 @@ function startRecordingCapture() {
     ) || "";
   const rec = new MediaRecorder(
     stream,
-    mime ? { mimeType: mime, videoBitsPerSecond: 3_600_000 } : undefined
+    mime ? { mimeType: mime, videoBitsPerSecond: 6_000_000 } : undefined
   );
   state.recordedChunks = [];
   rec.ondataavailable = (ev) => {
@@ -312,23 +442,39 @@ function startRecordingCapture() {
 async function drawStillPreview() {
   if (!state.manifest) return;
   try {
-    const preview = makeVideo(outcomeVideoUrl("reveal_base", state.resolvedOutcome));
-    await waitVideoReady(preview);
+    const preview = createPooledVideo();
+    const url = outcomeVideoUrl("reveal_base", state.resolvedOutcome);
+    const blobUrl = await fetchBlobUrl(url);
+    await loadPooledVideo(preview, blobUrl, { waitThrough: false });
     preview.currentTime = 3.2;
     await new Promise((resolve) => {
-      preview.addEventListener("seeked", resolve, { once: true });
+      const t = setTimeout(resolve, 600);
+      preview.addEventListener(
+        "seeked",
+        () => {
+          clearTimeout(t);
+          resolve();
+        },
+        { once: true }
+      );
     });
-    ctx.drawImage(preview, 0, 0, dom.canvas.width, dom.canvas.height);
+    if (state.phase === "idle" && preview.videoWidth > 0) {
+      ctx.drawImage(preview, 0, 0, dom.canvas.width, dom.canvas.height);
+    }
     preview.removeAttribute("src");
     preview.load();
+    preview.remove();
   } catch {
-    ctx.fillStyle = "#05070c";
-    ctx.fillRect(0, 0, dom.canvas.width, dom.canvas.height);
+    if (state.phase === "idle") {
+      ctx.fillStyle = "#05070c";
+      ctx.fillRect(0, 0, dom.canvas.width, dom.canvas.height);
+    }
   }
 }
 
 async function startPlayback({ startAtReveal = false, record = false } = {}) {
   if (!state.manifest) return;
+  unlockMediaPoolSync();
   stopCurrentPlayback();
   const token = state.runToken;
 
@@ -341,23 +487,89 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   state.phase = "loading";
   dom.overlayPrompt.classList.remove("hidden");
   dom.playCenterBtn.disabled = true;
-  dom.playCenterText.textContent = "Buffering layers…";
   setButtonsForPlayback(false);
 
   const orbStart = Number(state.manifest.orbStart ?? 14.2);
-  const intro = makeVideo(outcomeVideoUrl("intro", outcome));
-  const reveal = makeVideo(outcomeVideoUrl("reveal_base", outcome));
-  const orbs = state.pull.map((rarity, slot) => {
+  const introUrl = outcomeVideoUrl("intro", outcome);
+  const revealUrl = outcomeVideoUrl("reveal_base", outcome);
+  const orbSpecs = state.pull.map((rarity, slot) => {
     const key = `slot${String(slot).padStart(2, "0")}_r${rarity}`;
     const meta = state.manifest.orbs[key];
     if (!meta) throw new Error(`Missing orb layer ${key}`);
-    return { meta, video: makeVideo(joinUrl(state.assetsBase, meta.file)) };
+    return { meta, url: joinUrl(state.assetsBase, meta.file), video: mediaPool.orbs[slot] };
   });
 
-  state.media = { intro, reveal, orbs };
+  // Download every needed layer completely into RAM before playback begins so low-end / mobile
+  // devices never suffer mid-reveal network stalls, missing orbs, or first-play flickering.
+  const urlsToFetch = startAtReveal
+    ? [revealUrl, ...orbSpecs.map((o) => o.url)]
+    : [introUrl, revealUrl, ...orbSpecs.map((o) => o.url)];
+
+  let loadedCount = 0;
+  const totalCount = urlsToFetch.length;
+  dom.playCenterText.textContent = `Loading layers (0/${totalCount})…`;
+
+  let fetched;
+  try {
+    fetched = await Promise.all(
+      urlsToFetch.map((u) =>
+        fetchBlobUrl(u).then((blobUrl) => {
+          loadedCount++;
+          if (token === state.runToken) {
+            dom.playCenterText.textContent = `Loading layers (${loadedCount}/${totalCount})…`;
+          }
+          return [u, blobUrl];
+        })
+      )
+    );
+  } catch {
+    if (token !== state.runToken) return;
+    state.phase = "idle";
+    dom.playCenterBtn.disabled = false;
+    dom.playCenterText.textContent = "Retry pull";
+    return;
+  }
+
+  if (token !== state.runToken) return;
+  const blobByUrl = new Map(fetched);
+
+  dom.playCenterText.textContent = "Preparing decoders…";
+
+  const intro = mediaPool.intro;
+  const reveal = mediaPool.reveal;
+
+  // Per-orb frame cache so if a decoder briefly seeks or drops a frame, the last good frame
+  // stays visible instead of flickering blank.
+  const orbs = orbSpecs.map((spec) => {
+    const cacheCanvas = document.createElement("canvas");
+    cacheCanvas.width = spec.meta.w;
+    cacheCanvas.height = spec.meta.h;
+    return {
+      meta: spec.meta,
+      video: spec.video,
+      cacheCanvas,
+      cacheCtx: cacheCanvas.getContext("2d"),
+      hasCachedFrame: false,
+      lastSeekAt: 0,
+      lastKickAt: 0,
+    };
+  });
+  state.activeOrbs = orbs;
 
   try {
-    await Promise.all([waitVideoReady(intro), waitVideoReady(reveal), ...orbs.map((o) => waitVideoReady(o.video))]);
+    const decodeJobs = [
+      loadPooledVideo(reveal, blobByUrl.get(revealUrl), { waitThrough: true }),
+      ...orbSpecs.map((o) => loadPooledVideo(o.video, blobByUrl.get(o.url), { waitThrough: true })),
+    ];
+    if (!startAtReveal) {
+      decodeJobs.unshift(loadPooledVideo(intro, blobByUrl.get(introUrl), { waitThrough: true }));
+    }
+    await Promise.all(decodeJobs);
+    await Promise.all([
+      !startAtReveal ? seekVideoZero(intro) : Promise.resolve(),
+      seekVideoZero(reveal),
+      ...orbs.map((o) => seekVideoZero(o.video)),
+    ]);
   } catch {
     if (token !== state.runToken) return;
     state.phase = "idle";
@@ -368,7 +580,9 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
 
   if (token !== state.runToken) return;
 
-  const totalDur = (intro.duration || orbStart) + (reveal.duration || 5.2);
+  const introDur = !startAtReveal && intro.duration ? intro.duration : orbStart;
+  const revealDur = reveal.duration || 5.2;
+  const totalDur = introDur + revealDur;
   dom.timelineSplitMark.style.left = `${((orbStart / totalDur) * 100).toFixed(2)}%`;
 
   dom.overlayPrompt.classList.add("hidden");
@@ -396,11 +610,13 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
       // ignore
     }
 
-    reveal.currentTime = 0;
     for (const o of orbs) {
-      o.video.currentTime = 0;
+      o.hasCachedFrame = false;
+      o.cacheCtx.clearRect(0, 0, o.meta.w, o.meta.h);
+      o.video.playbackRate = 1;
     }
 
+    // Start reveal base and all 10 RAM-cached orbs together.
     await Promise.all([
       reveal.play().catch(() => {}),
       ...orbs.map((o) => o.video.play().catch(() => {})),
@@ -427,11 +643,11 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     }
   }
 
-  function drawTick() {
+  function drawTick(now) {
     if (token !== state.runToken) return;
 
     if (state.phase === "intro") {
-      if (intro.readyState >= 2) {
+      if (intro.readyState >= 2 && intro.videoWidth > 0) {
         ctx.drawImage(intro, 0, 0, dom.canvas.width, dom.canvas.height);
       }
       updateTimeUi(intro.currentTime, totalDur);
@@ -439,18 +655,48 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
         enterReveal();
       }
     } else if (state.phase === "reveal") {
-      if (reveal.readyState >= 2) {
+      if (reveal.readyState >= 2 && reveal.videoWidth > 0) {
         ctx.drawImage(reveal, 0, 0, dom.canvas.width, dom.canvas.height);
       }
       const refTime = reveal.currentTime;
       for (const o of orbs) {
-        if (o.video.readyState >= 2) {
-          if (!o.video.ended && Math.abs(o.video.currentTime - refTime) > 0.065) {
-            o.video.currentTime = refTime;
+        const v = o.video;
+
+        // If a mobile/low-end decoder paused or failed initial play(), kick it back into motion.
+        if (v.paused && !v.ended && now - o.lastKickAt > 250) {
+          o.lastKickAt = now;
+          v.play().catch(() => {});
+        }
+
+        // Smooth rate-nudge sync avoids VP9 keyframe seek flicker; only hard-seek on large drift.
+        if (!v.ended && !v.seeking) {
+          const drift = refTime - v.currentTime; // positive = orb behind reveal
+          const absDrift = Math.abs(drift);
+          if (absDrift > 0.35 && now - o.lastSeekAt > 650) {
+            o.lastSeekAt = now;
+            v.playbackRate = 1;
+            try {
+              v.currentTime = Math.min(v.duration || refTime, refTime);
+            } catch {
+              // ignore
+            }
+          } else if (absDrift > 0.05) {
+            v.playbackRate = drift > 0 ? 1.07 : 0.93;
+          } else if (v.playbackRate !== 1) {
+            v.playbackRate = 1;
           }
-          ctx.drawImage(o.video, o.meta.x, o.meta.y, o.meta.w, o.meta.h);
+        }
+
+        if (v.readyState >= 2 && !v.seeking && v.videoWidth > 0) {
+          o.cacheCtx.clearRect(0, 0, o.meta.w, o.meta.h);
+          o.cacheCtx.drawImage(v, 0, 0, o.meta.w, o.meta.h);
+          o.hasCachedFrame = true;
+          ctx.drawImage(v, o.meta.x, o.meta.y, o.meta.w, o.meta.h);
+        } else if (o.hasCachedFrame) {
+          ctx.drawImage(o.cacheCanvas, o.meta.x, o.meta.y, o.meta.w, o.meta.h);
         }
       }
+
       updateTimeUi(orbStart + refTime, totalDur);
       if (reveal.ended) {
         finishPlayback();
@@ -467,7 +713,6 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     state.phase = "intro";
     dom.hudPhase.hidden = false;
     dom.hudPhase.textContent = `${OUTCOME_LABELS[outcome] || outcome} · Intro`;
-    intro.currentTime = 0;
     await intro.play().catch(() => {});
   }
 
