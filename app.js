@@ -411,8 +411,14 @@ function applyMuteUi() {
     dom.muteBtn.setAttribute("aria-pressed", state.muted ? "true" : "false");
     dom.muteBtn.classList.toggle("btn--muted", state.muted);
   }
-  if (dom.muteIconOn) dom.muteIconOn.hidden = state.muted;
-  if (dom.muteIconOff) dom.muteIconOff.hidden = !state.muted;
+  if (dom.muteIconOn) {
+    dom.muteIconOn.toggleAttribute("hidden", state.muted);
+    dom.muteIconOn.style.display = state.muted ? "none" : "";
+  }
+  if (dom.muteIconOff) {
+    dom.muteIconOff.toggleAttribute("hidden", !state.muted);
+    dom.muteIconOff.style.display = state.muted ? "" : "none";
+  }
   if (dom.muteBtnText) dom.muteBtnText.textContent = state.muted ? "Muted" : "Sound";
 }
 

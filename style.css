@@ -219,6 +219,10 @@ body {
   color: var(--p-accent);
 }
 
+[hidden] {
+  display: none !important;
+}
+
 .btn--icon svg {
   flex-shrink: 0;
 }
