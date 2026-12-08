@@ -1,6 +1,7 @@
-// GachaAnim — client-side layered Project SEKAI 3D pull renderer (video-only).
+// GachaAnim — client-side layered Project SEKAI 3D pull renderer with synced audio, mute, and pause.
 // Composites hardware-decoded H.264 intro_<outcome>.mp4 -> reveal_base_<outcome>.mp4 +
-// up to 3 H.264 premultiplied-RGB + Alpha orb atlases (assets/orbs_r{2,3,4}.mp4) via WebGL.
+// up to 3 H.264 premultiplied-RGB + Alpha orb atlases (assets/orbs_r{2,3,4}.mp4) via WebGL,
+// paired with synced 3rd-anniversary gacha BGM + SE tracks (assets/audio_{normal,rainbow}.m4a).
 
 const OUTCOME_LABELS = {
   auto: "Auto (by pull)",
@@ -24,9 +25,14 @@ const dom = {
   outcomeSelect: document.getElementById("outcomeSelect"),
   slotsGrid: document.getElementById("slotsGrid"),
   playBtn: document.getElementById("playBtn"),
+  pauseBtn: document.getElementById("pauseBtn"),
   skipBtn: document.getElementById("skipBtn"),
   rollBtn: document.getElementById("rollBtn"),
   navRollBtn: document.getElementById("navRollBtn"),
+  muteBtn: document.getElementById("muteBtn"),
+  muteIconOn: document.getElementById("muteIconOn"),
+  muteIconOff: document.getElementById("muteIconOff"),
+  muteBtnText: document.getElementById("muteBtnText"),
   recordBtn: document.getElementById("recordBtn"),
   timelineSplitMark: document.getElementById("timelineSplitMark"),
   timelineFill: document.getElementById("timelineFill"),
@@ -294,7 +300,15 @@ function createPooledVideo() {
   return v;
 }
 
-// Persistent pool of 5 blessed <video> elements (intro, reveal, and at most 3 rarity atlases).
+function createPooledAudio() {
+  const a = document.createElement("audio");
+  a.preload = "auto";
+  a.crossOrigin = "anonymous";
+  mediaPoolHost.appendChild(a);
+  return a;
+}
+
+// Persistent pool of 5 blessed <video> elements + 1 synced <audio> element.
 // During reveal only 2 to 4 hardware H.264 streams decode simultaneously.
 const mediaPool = {
   intro: createPooledVideo(),
@@ -304,6 +318,10 @@ const mediaPool = {
     3: createPooledVideo(),
     4: createPooledVideo(),
   },
+  audio: createPooledAudio(),
+  audioCtx: null,
+  audioSource: null,
+  audioDest: null,
   unlocked: false,
 };
 
@@ -321,11 +339,21 @@ const state = {
   resolvedOutcome: "r04",
   pull: [4, 2, 2, 2, 2, 3, 2, 2, 2, 2],
   phase: "idle", // idle | loading | intro | reveal | done
+  paused: false,
+  muted: (() => {
+    try {
+      return localStorage.getItem("gacha_anim_muted") === "1";
+    } catch {
+      return false;
+    }
+  })(),
+  hasAudio: false,
   rafId: 0,
   runToken: 0,
   activeAtlases: new Map(), // rarity -> atlas playback state
   recorder: null,
   recordedChunks: [],
+  currentTickFn: null,
 };
 
 function joinUrl(base, rel) {
@@ -369,6 +397,120 @@ function parseAvailableRarities(manifest) {
     return Array.from({ length: 10 }, () => [...rarities]);
   }
   throw new Error("Unsupported orb_manifest.json format (expected v2 atlas manifest).");
+}
+
+function outcomeAudioUrl(outcome) {
+  const key = outcome === "r04" || outcome === "r03_r04" ? "rainbow" : "normal";
+  const rel = state.videoSubdir ? `${state.videoSubdir}/audio_${key}.m4a` : `audio_${key}.m4a`;
+  return joinUrl(state.assetsBase, rel);
+}
+
+function applyMuteUi() {
+  mediaPool.audio.muted = state.muted;
+  if (dom.muteBtn) {
+    dom.muteBtn.setAttribute("aria-pressed", state.muted ? "true" : "false");
+    dom.muteBtn.classList.toggle("btn--muted", state.muted);
+  }
+  if (dom.muteIconOn) dom.muteIconOn.hidden = state.muted;
+  if (dom.muteIconOff) dom.muteIconOff.hidden = !state.muted;
+  if (dom.muteBtnText) dom.muteBtnText.textContent = state.muted ? "Muted" : "Sound";
+}
+
+function toggleMute() {
+  state.muted = !state.muted;
+  try {
+    localStorage.setItem("gacha_anim_muted", state.muted ? "1" : "0");
+  } catch {
+    // ignore
+  }
+  applyMuteUi();
+}
+
+function updatePauseUi() {
+  if (!dom.pauseBtn) return;
+  const active = state.phase === "intro" || state.phase === "reveal";
+  dom.pauseBtn.disabled = !active;
+  dom.pauseBtn.textContent = state.paused ? "Resume" : "Pause";
+  dom.pauseBtn.classList.toggle("btn--paused", active && state.paused);
+}
+
+function ensureAudioGraphForRecording() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!mediaPool.audioCtx) {
+      mediaPool.audioCtx = new AudioCtx();
+      mediaPool.audioSource = mediaPool.audioCtx.createMediaElementSource(mediaPool.audio);
+      mediaPool.audioDest = mediaPool.audioCtx.createMediaStreamDestination();
+      mediaPool.audioSource.connect(mediaPool.audioCtx.destination);
+      mediaPool.audioSource.connect(mediaPool.audioDest);
+    }
+    if (mediaPool.audioCtx.state === "suspended") {
+      mediaPool.audioCtx.resume().catch(() => {});
+    }
+    return mediaPool.audioDest.stream;
+  } catch {
+    return null;
+  }
+}
+
+function togglePause() {
+  if (state.phase !== "intro" && state.phase !== "reveal") return;
+  state.paused = !state.paused;
+
+  if (state.paused) {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = 0;
+    }
+    try {
+      if (state.phase === "intro") mediaPool.intro.pause();
+      if (state.phase === "reveal") {
+        mediaPool.reveal.pause();
+        for (const a of state.activeAtlases.values()) a.video.pause();
+      }
+      mediaPool.audio.pause();
+      if (state.recorder && state.recorder.state === "recording") {
+        state.recorder.pause();
+      }
+    } catch {
+      // ignore
+    }
+    dom.hudPhase.hidden = false;
+    dom.hudPhase.textContent = `${OUTCOME_LABELS[state.resolvedOutcome] || state.resolvedOutcome} · Paused`;
+  } else {
+    if (mediaPool.audioCtx && mediaPool.audioCtx.state === "suspended") {
+      mediaPool.audioCtx.resume().catch(() => {});
+    }
+    try {
+      if (state.phase === "intro") {
+        mediaPool.intro.play().catch(() => {});
+        if (state.hasAudio) {
+          mediaPool.audio.currentTime = Math.min(mediaPool.audio.duration || 0, mediaPool.intro.currentTime);
+          mediaPool.audio.play().catch(() => {});
+        }
+        dom.hudPhase.textContent = `${OUTCOME_LABELS[state.resolvedOutcome] || state.resolvedOutcome} · Intro`;
+      } else if (state.phase === "reveal") {
+        const orbStart = Number(state.manifest?.orbStart ?? 14.2);
+        mediaPool.reveal.play().catch(() => {});
+        for (const a of state.activeAtlases.values()) a.video.play().catch(() => {});
+        if (state.hasAudio) {
+          mediaPool.audio.currentTime = Math.min(mediaPool.audio.duration || 0, orbStart + mediaPool.reveal.currentTime);
+          mediaPool.audio.play().catch(() => {});
+        }
+        dom.hudPhase.textContent = `${OUTCOME_LABELS[state.resolvedOutcome] || state.resolvedOutcome} · Reveal`;
+      }
+      if (state.recorder && state.recorder.state === "paused") {
+        state.recorder.resume();
+      }
+    } catch {
+      // ignore
+    }
+    if (state.currentTickFn && !state.rafId) {
+      state.rafId = requestAnimationFrame(state.currentTickFn);
+    }
+  }
+  updatePauseUi();
 }
 
 function outcomeVideoUrl(kind, key) {
@@ -446,6 +588,15 @@ function unlockMediaPoolSync() {
     } catch {
       // ignore empty-src play errors; interaction touch still registers on WebKit/Blink
     }
+  }
+  try {
+    mediaPool.audio.muted = state.muted;
+    const ap = mediaPool.audio.play();
+    if (ap && typeof ap.then === "function") {
+      ap.then(() => mediaPool.audio.pause()).catch(() => {});
+    }
+  } catch {
+    // ignore empty-src play errors
   }
 }
 
@@ -561,6 +712,8 @@ function cancelAtlasFrameCallbacks() {
 
 function stopCurrentPlayback() {
   state.runToken++;
+  state.paused = false;
+  state.currentTickFn = null;
   if (state.rafId) {
     cancelAnimationFrame(state.rafId);
     state.rafId = 0;
@@ -586,8 +739,15 @@ function stopCurrentPlayback() {
       // ignore
     }
   }
+  try {
+    mediaPool.audio.pause();
+    mediaPool.audio.playbackRate = 1;
+  } catch {
+    // ignore
+  }
   state.activeAtlases.clear();
   dom.hudPhase.hidden = true;
+  updatePauseUi();
 }
 
 function updateTimeUi(t, total) {
@@ -654,6 +814,7 @@ function rollRandomPull() {
 function setButtonsForPlayback(active) {
   dom.skipBtn.disabled = !active;
   dom.playBtn.textContent = active ? "Replay pull" : "Play pull";
+  updatePauseUi();
 }
 
 function startRecordingCapture() {
@@ -661,9 +822,17 @@ function startRecordingCapture() {
     return null;
   }
   const fps = Number(state.manifest?.fps || 60);
-  const stream = dom.canvas.captureStream(fps);
+  const canvasStream = dom.canvas.captureStream(fps);
+  const tracks = [...canvasStream.getVideoTracks()];
+  if (state.hasAudio && !state.muted) {
+    const audioStream = ensureAudioGraphForRecording();
+    if (audioStream) {
+      tracks.push(...audioStream.getAudioTracks());
+    }
+  }
+  const stream = new MediaStream(tracks);
   const mime =
-    ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) =>
+    ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"].find((m) =>
       MediaRecorder.isTypeSupported(m)
     ) || "";
   const rec = new MediaRecorder(
@@ -752,6 +921,7 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
 
   const introUrl = outcomeVideoUrl("intro", outcome);
   const revealUrl = outcomeVideoUrl("reveal_base", outcome);
+  const audioUrl = outcomeAudioUrl(outcome);
 
   // Only load the unique rarity atlases actually present in this 10-pull (1 to 3 H.264 streams).
   const neededRarities = [...new Set(state.pull)].sort((a, b) => a - b);
@@ -774,6 +944,8 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   const totalCount = urlsToFetch.length;
   dom.playCenterText.textContent = `Loading assets (0/${totalCount})…`;
 
+  const audioFetchPromise = fetchBlobUrl(audioUrl).catch(() => null);
+
   let fetched;
   try {
     fetched = await Promise.all(
@@ -795,6 +967,7 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     return;
   }
 
+  const audioBlobUrl = await audioFetchPromise;
   if (token !== state.runToken) return;
   const blobByUrl = new Map(fetched);
 
@@ -802,6 +975,8 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
 
   const intro = mediaPool.intro;
   const reveal = mediaPool.reveal;
+  const audio = mediaPool.audio;
+  state.hasAudio = Boolean(audioBlobUrl);
 
   // Build per-rarity atlas state with exact requestVideoFrameCallback mediaTime tracking.
   const activeAtlases = new Map();
@@ -844,12 +1019,23 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     if (!startAtReveal) {
       decodeJobs.unshift(loadPooledVideo(intro, blobByUrl.get(introUrl), { waitThrough: true }));
     }
+    if (audioBlobUrl) {
+      decodeJobs.push(loadPooledVideo(audio, audioBlobUrl, { waitThrough: false }).catch(() => {}));
+    }
     await Promise.all(decodeJobs);
     await Promise.all([
       !startAtReveal ? seekVideoZero(intro) : Promise.resolve(),
       seekVideoZero(reveal),
       ...atlasSpecs.map((a) => seekVideoZero(a.video)),
     ]);
+    if (state.hasAudio) {
+      try {
+        audio.muted = state.muted;
+        audio.currentTime = startAtReveal ? orbStart : 0;
+      } catch {
+        // ignore
+      }
+    }
   } catch {
     if (token !== state.runToken) return;
     state.phase = "idle";
@@ -904,16 +1090,35 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     }
 
     // Start reveal base + 1..3 RAM-cached hardware H.264 atlases simultaneously.
-    await Promise.all([
+    const startJobs = [
       reveal.play().catch(() => {}),
       ...[...activeAtlases.values()].map((a) => a.video.play().catch(() => {})),
-    ]);
+    ];
+    if (state.hasAudio) {
+      if (Math.abs(audio.currentTime - orbStart) > 0.25 || audio.paused) {
+        try {
+          audio.currentTime = orbStart;
+        } catch {
+          // ignore
+        }
+        startJobs.push(audio.play().catch(() => {}));
+      }
+    }
+    await Promise.all(startJobs);
+    updatePauseUi();
   }
 
   function finishPlayback() {
     if (token !== state.runToken) return;
     cancelAtlasFrameCallbacks();
     state.phase = "done";
+    state.paused = false;
+    state.currentTickFn = null;
+    try {
+      audio.pause();
+    } catch {
+      // ignore
+    }
     updateTimeUi(totalDur, totalDur);
     dom.hudPhase.hidden = true;
     setButtonsForPlayback(false);
@@ -932,13 +1137,23 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
   }
 
   function drawTick(now) {
-    if (token !== state.runToken) return;
+    if (token !== state.runToken || state.paused) return;
 
     if (state.phase === "intro") {
       if (intro.readyState >= 2 && intro.videoWidth > 0) {
         const t = intro.currentTime;
         compositor.drawBaseVideo(intro, { upload: t !== lastIntroTime });
         lastIntroTime = t;
+      }
+      if (state.hasAudio && !audio.paused && !audio.ended) {
+        const drift = intro.currentTime - audio.currentTime;
+        if (Math.abs(drift) > 0.22) {
+          try {
+            audio.currentTime = intro.currentTime;
+          } catch {
+            // ignore
+          }
+        }
       }
       updateTimeUi(intro.currentTime, totalDur);
       if (intro.ended || (intro.duration && intro.currentTime >= intro.duration - 0.015)) {
@@ -1021,16 +1236,23 @@ async function startPlayback({ startAtReveal = false, record = false } = {}) {
     state.rafId = requestAnimationFrame(drawTick);
   }
 
+  state.currentTickFn = drawTick;
   if (startAtReveal) {
     await enterReveal();
   } else {
     state.phase = "intro";
     dom.hudPhase.hidden = false;
     dom.hudPhase.textContent = `${OUTCOME_LABELS[outcome] || outcome} · Intro`;
-    await intro.play().catch(() => {});
+    updatePauseUi();
+    await Promise.all([
+      intro.play().catch(() => {}),
+      state.hasAudio ? audio.play().catch(() => {}) : Promise.resolve(),
+    ]);
   }
 
-  state.rafId = requestAnimationFrame(drawTick);
+  if (!state.paused) {
+    state.rafId = requestAnimationFrame(drawTick);
+  }
 }
 
 async function init() {
@@ -1078,6 +1300,8 @@ async function init() {
     dom.navRollBtn.disabled = !anyEditable;
     dom.recordBtn.disabled = typeof MediaRecorder === "undefined";
     dom.playCenterText.textContent = "Play 10-pull";
+    applyMuteUi();
+    updatePauseUi();
 
     drawStillPreview();
   } catch {
@@ -1092,6 +1316,8 @@ dom.outcomeSelect.addEventListener("change", () => {
 
 dom.playBtn.addEventListener("click", () => startPlayback());
 dom.playCenterBtn.addEventListener("click", () => startPlayback());
+dom.pauseBtn?.addEventListener("click", togglePause);
+dom.muteBtn?.addEventListener("click", toggleMute);
 dom.skipBtn.addEventListener("click", () => startPlayback({ startAtReveal: true }));
 dom.recordBtn.addEventListener("click", () => startPlayback({ record: true }));
 
@@ -1107,7 +1333,14 @@ window.addEventListener("keydown", (ev) => {
   if (ev.target && ["INPUT", "SELECT", "TEXTAREA"].includes(ev.target.tagName)) return;
   if (ev.code === "Space" && !dom.playBtn.disabled) {
     ev.preventDefault();
-    startPlayback();
+    if (state.phase === "intro" || state.phase === "reveal") {
+      togglePause();
+    } else {
+      startPlayback();
+    }
+  } else if ((ev.key === "m" || ev.key === "M")) {
+    ev.preventDefault();
+    toggleMute();
   } else if ((ev.key === "r" || ev.key === "R") && !dom.rollBtn.disabled) {
     ev.preventDefault();
     handleRoll();
